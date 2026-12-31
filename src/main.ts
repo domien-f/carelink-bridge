@@ -12,7 +12,7 @@ dotenv.config();
 import { loadConfig } from './config.js';
 import { CareLinkClient } from './carelink/client.js';
 import { transform } from './transform/index.js';
-import { makeRecencyFilter } from './filter.js';
+import { makeRecencyUploader } from './filter.js';
 import { upload } from './nightscout/upload.js';
 import * as logger from './logger.js';
 import { login, LOGINDATA_FILE } from './login.js';
@@ -34,24 +34,24 @@ const baseUrl = config.nsBaseUrl || ('https://' + config.nsHost);
 const entriesUrl = baseUrl + '/api/v1/entries.json';
 const devicestatusUrl = baseUrl + '/api/v1/devicestatus.json';
 
-const filterSgvs = makeRecencyFilter<NightscoutSGVEntry>(item => item.date);
-const filterDeviceStatus = makeRecencyFilter<NightscoutDeviceStatus>(
+const uploadNewSgvs = makeRecencyUploader<NightscoutSGVEntry>(
+  item => item.date,
+  items => upload(items, entriesUrl, config.nsSecret),
+);
+const uploadNewDeviceStatus = makeRecencyUploader<NightscoutDeviceStatus>(
   item => new Date(item.created_at).getTime(),
+  items => upload(items, devicestatusUrl, config.nsSecret),
 );
 
 function sleep(ms: number): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
-async function uploadIfNew(items: unknown[], endpoint: string): Promise<void> {
-  if (items.length === 0) {
-    logger.log('No new items for', endpoint);
-    return;
-  }
+async function tryUpload(uploading: Promise<void>): Promise<void> {
   try {
-    await upload(items, endpoint, config.nsSecret);
+    await uploading;
   } catch (err) {
-    // Continue even if Nightscout can't be reached
+    // Continue even if Nightscout can't be reached; the items are sent again next time
     console.error(err);
   }
 }
@@ -66,16 +66,14 @@ async function requestLoop(): Promise<void> {
         console.log('[Bridge] Data keys:', Object.keys(data || {}));
       } else {
         const transformed = transform(data, config.sgvLimit);
-        const newSgvs = filterSgvs(transformed.entries);
-        const newDeviceStatuses = filterDeviceStatus(transformed.devicestatus);
 
         logger.log(
           `Next check in ${Math.round(config.interval / 1000)}s` +
           ` (at ${new Date(Date.now() + config.interval)})`,
         );
 
-        await uploadIfNew(newSgvs, entriesUrl);
-        await uploadIfNew(newDeviceStatuses, devicestatusUrl);
+        await tryUpload(uploadNewSgvs(transformed.entries));
+        await tryUpload(uploadNewDeviceStatus(transformed.devicestatus));
       }
     } catch (error) {
       console.error(error);
